@@ -1,5 +1,4 @@
 import json
-import os
 import sys
 
 import review_state
@@ -9,7 +8,7 @@ def main():
     hook_input = json.load(sys.stdin)
     if hook_input.get("agent_type") != "reviewer":
         return 0
-    os.chdir(os.environ["CLAUDE_PROJECT_DIR"])
+    review_state.enter_session_repo(hook_input)
     current = review_state.fingerprint()
     if current is None:
         return 0

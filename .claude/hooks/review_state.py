@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -14,6 +15,14 @@ def git(*args: str) -> str | None:
     if result.returncode != 0:
         return None
     return result.stdout
+
+
+def enter_session_repo(hook_input: dict) -> None:
+    start = hook_input.get("cwd") or os.environ["CLAUDE_PROJECT_DIR"]
+    os.chdir(start)
+    top = git("rev-parse", "--show-toplevel")
+    if top:
+        os.chdir(top.strip())
 
 
 def base_commit() -> str | None:
