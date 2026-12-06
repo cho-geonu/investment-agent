@@ -1,5 +1,4 @@
 import json
-import os
 import subprocess
 import sys
 
@@ -42,7 +41,7 @@ def require_review(retrying, state, current):
 
 def main():
     hook_input = json.load(sys.stdin)
-    os.chdir(os.environ["CLAUDE_PROJECT_DIR"])
+    review_state.enter_session_repo(hook_input)
     current = review_state.fingerprint()
     if current is None:
         return 0
