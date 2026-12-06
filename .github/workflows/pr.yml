@@ -1,0 +1,147 @@
+name: PR 검사와 자동 merge
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - if: hashFiles('backend/pyproject.toml') != ''
+        uses: astral-sh/setup-uv@v6
+
+      - if: hashFiles('web/package-lock.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - if: hashFiles('web/package-lock.json') != ''
+        working-directory: web
+        run: npm ci
+
+      - name: 바뀐 파일 검사
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mapfile -t files < <(git diff --name-only --diff-filter=d "$BASE_SHA"...HEAD)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "검사할 파일이 없습니다."
+            exit 0
+          fi
+          python3 scripts/check.py "${files[@]}"
+
+  review:
+    needs: checks
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      verdict: ${{ steps.review.outputs.structured_output }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - id: review
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          prompt: |
+            이 PR을 리뷰하고 사람 없이 merge해도 되는지 판정하세요.
+            저장소: ${{ github.repository }}, PR 번호: ${{ github.event.pull_request.number }}
+
+            1. CLAUDE.md와 .claude/ 아래 지침을 먼저 읽고, `git diff origin/${{ github.base_ref }}...HEAD`로 변경을 확인하세요. 판단에 필요하면 주변 코드도 읽으세요.
+            2. 찾을 것은 동작이 틀리는 버그, 보안 문제, 데이터 손실, 프로젝트 지침 위반입니다. 보안 문제에는 시크릿 노출, 인증 우회, 외부 입력 검증 누락이 포함됩니다. 취향이나 스타일 지적은 하지 마세요.
+            3. merge를 막아야 할 문제마다 해당 줄에 한국어 인라인 코멘트를 남기세요. 무엇이 틀렸고, 어떤 입력에서 어떻게 깨지는지 적습니다. 확신이 없는 지적은 남기지 마세요.
+            4. 위험도를 정하세요.
+               - low: 문서, 테스트만 바꾼 변경, 기존 동작을 바꾸지 않는 추가
+               - medium: 일반적인 기능 추가와 수정
+               - high: 인증, 시크릿, 주문이나 매매처럼 돈이나 계정에 닿는 코드, 데이터 스키마와 마이그레이션, 되돌리기 어려운 변경, diff만으로 영향 범위를 판단할 수 없는 변경
+            5. needs_human은 위험도와 별개로 사람이 꼭 봐야 한다고 판단할 때만 true로 둡니다.
+            6. blocking_findings에는 3번에서 남긴 코멘트 수를 넣고, summary에는 판정 근거를 한국어 두세 문장으로 적습니다.
+          claude_args: |
+            --permission-mode default
+            --max-turns 40
+            --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),mcp__github_inline_comment__create_inline_comment"
+            --json-schema '{"type":"object","properties":{"risk":{"type":"string","enum":["low","medium","high"]},"blocking_findings":{"type":"integer","minimum":0},"needs_human":{"type":"boolean"},"summary":{"type":"string"}},"required":["risk","blocking_findings","needs_human","summary"],"additionalProperties":false}'
+
+  merge:
+    needs: review
+    if: needs.review.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: 판정에 따라 merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          VERDICT: ${{ needs.review.outputs.verdict }}
+        run: |
+          comment() {
+            printf '%s\n' "$1" > body.md
+            gh pr comment "$PR" --body-file body.md
+          }
+
+          if [ -z "$VERDICT" ]; then
+            comment "AI 리뷰가 판정을 내지 못해 자동 merge하지 않았습니다. 워크플로를 다시 실행하거나 직접 merge해 주세요."
+            exit 1
+          fi
+
+          risk=$(jq -r '.risk' <<< "$VERDICT")
+          blocking=$(jq -r '.blocking_findings' <<< "$VERDICT")
+          needs_human=$(jq -r '.needs_human' <<< "$VERDICT")
+          summary=$(jq -r '.summary' <<< "$VERDICT")
+          expected=$(gh pr view "$PR" --json changedFiles --jq '.changedFiles')
+          if ! files=$(gh api --paginate "repos/$GH_REPO/pulls/$PR/files" --jq '.[].filename') || [ "$(grep -c . <<< "$files")" != "$expected" ]; then
+            comment "바뀐 파일 목록을 받지 못해 자동 merge하지 않았습니다. 워크플로를 다시 실행하거나 직접 merge해 주세요."
+            exit 1
+          fi
+          guarded=$(grep -E '^(\.github/|\.claude/|evals/|scripts/check\.py$|scripts/no_comments\.py$)' <<< "$files" || true)
+          record="위험도 ${risk} · 막는 지적 ${blocking}건 · 사람 확인 요청 ${needs_human}
+          ${summary}"
+
+          if [ "$blocking" != "0" ]; then
+            comment "자동 merge 보류: 고칠 문제가 ${blocking}건 있습니다. 인라인 코멘트를 확인해 주세요.
+
+          ${record}"
+            exit 1
+          fi
+
+          if [ "$risk" = "high" ] || [ "$needs_human" = "true" ] || [ -n "$guarded" ]; then
+            reason="위험도가 높거나 AI가 사람 확인을 요청했습니다."
+            if [ -n "$guarded" ]; then
+              reason="검사·리뷰 규칙이나 평가셋을 바꾸는 파일이 있습니다: $(echo "$guarded" | paste -sd ',' -)"
+            fi
+            comment "사람 확인이 필요해 자동 merge하지 않았습니다. ${reason}
+
+          ${record}"
+            exit 0
+          fi
+
+          comment "자동 merge합니다.
+
+          ${record}"
+          gh pr merge "$PR" --squash --delete-branch --match-head-commit "$HEAD_SHA"
